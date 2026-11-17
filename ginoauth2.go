@@ -21,8 +21,8 @@
 //	}
 //
 //	func UidCheck(tc *TokenContainer, ctx *gin.Context) bool {
-//	 uid := tc.Scopes["uid"].(string)
-//	 if uid != "sszuecs" {
+//	 uid, ok := tc.Scopes["uid"].(string)
+//	 if !ok || uid != "sszuecs" {
 //	  return false
 //	 }
 //	 ctx.Set("uid", uid)
@@ -35,7 +35,7 @@
 //		router.Use(ginglog.Logger(3 * time.Second))
 //		router.Use(gin.Recovery())
 //
-//		ginoauth2.VarianceTimer = 300 * time.Millisecond // defaults to 30s
+//		ginoauth2.VarianceTimer = 300 * time.Millisecond // defaults to 10s
 //
 //		public := router.Group("/api")
 //		public.GET("/", func(c *gin.Context) {
@@ -53,10 +53,13 @@
 package ginoauth2
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -67,14 +70,42 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// VarianceTimer controls the max runtime of Auth() and AuthChain() middleware
-var VarianceTimer time.Duration = 30000 * time.Millisecond
+// DefaultVarianceTimer is the value used for VarianceTimer if it is not
+// set to a positive duration.
+const DefaultVarianceTimer = 10 * time.Second
+
+// MaxResponseBodySize limits the number of bytes read from the tokeninfo
+// endpoint.
+const MaxResponseBodySize = 1 << 20
+
+// VarianceTimer is the deadline of the Auth() and AuthChain() middleware.
+// It is applied as a context deadline to the request to AuthInfoURL and
+// is checked between the AccessCheckFunctions, such that no work is left
+// running after the client received the 504. Custom AccessCheckFunctions
+// doing I/O must honor ctx.Request.Context() to be interrupted in time.
+// Values <= 0 fall back to DefaultVarianceTimer.
+var VarianceTimer time.Duration = DefaultVarianceTimer
 
 // AuthInfoURL is the URL to get information of your token
 var AuthInfoURL string
 
+// HTTPClientTimeout is the overall timeout of http requests to AuthInfoURL
+// that are made without a context deadline, for example by RequestAuthInfo
+// and GetTokenContainer. It should be larger than VarianceTimer.
+var HTTPClientTimeout = 30 * time.Second
+
 // Transport to use for client http connections to AuthInfoURL
-var Transport = http.Transport{}
+var Transport = http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	TLSHandshakeTimeout:   5 * time.Second,
+	ResponseHeaderTimeout: 30 * time.Second,
+	IdleConnTimeout:       90 * time.Second,
+	MaxIdleConns:          100,
+	MaxIdleConnsPerHost:   10,
+}
 
 // TokenContainer stores all relevant token information
 type TokenContainer struct {
@@ -114,7 +145,7 @@ func extractToken(r *http.Request) (*oauth2.Token, error) {
 	return &oauth2.Token{AccessToken: token, TokenType: typ}, nil
 }
 
-func requestAuthInfo(o Options, t *oauth2.Token) ([]byte, error) {
+func requestAuthInfo(ctx context.Context, o Options, t *oauth2.Token) ([]byte, error) {
 	var infoURL string
 	if o.AccessTokenInHeader {
 		infoURL = AuthInfoURL
@@ -124,8 +155,8 @@ func requestAuthInfo(o Options, t *oauth2.Token) ([]byte, error) {
 		infoURL = AuthInfoURL + "?" + uv.Encode()
 	}
 
-	client := &http.Client{Transport: &Transport}
-	req, err := http.NewRequest("GET", infoURL, nil)
+	client := &http.Client{Transport: &Transport, Timeout: HTTPClientTimeout}
+	req, err := http.NewRequestWithContext(ctx, "GET", infoURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -140,22 +171,76 @@ func requestAuthInfo(o Options, t *oauth2.Token) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodySize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > MaxResponseBodySize {
+		return nil, fmt.Errorf("response of the tokeninfo endpoint exceeds %d bytes", MaxResponseBodySize)
+	}
+	return body, nil
 }
 
+// RequestAuthInfo requests the token information from AuthInfoURL.
+// Use RequestAuthInfoContext to be able to cancel the request.
 func RequestAuthInfo(t *oauth2.Token) ([]byte, error) {
-	return requestAuthInfo(Options{}, t)
+	return requestAuthInfo(context.Background(), Options{}, t)
 }
 
+// RequestAuthInfoContext is like RequestAuthInfo, but the request is
+// bound to ctx.
+func RequestAuthInfoContext(ctx context.Context, t *oauth2.Token) ([]byte, error) {
+	return requestAuthInfo(ctx, Options{}, t)
+}
+
+func stringField(data map[string]interface{}, key string) (string, error) {
+	v, ok := data[key]
+	if !ok {
+		return "", fmt.Errorf("missing field %q in token info", key)
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("field %q in token info is not a string", key)
+	}
+	return s, nil
+}
+
+// ParseTokenContainer validates the token information received from the
+// tokeninfo endpoint for the given token and returns a TokenContainer.
+// It never panics on malformed data, but returns an error instead.
 func ParseTokenContainer(t *oauth2.Token, data map[string]interface{}) (*TokenContainer, error) {
+	if t == nil {
+		return nil, errors.New("no token")
+	}
+	if data == nil {
+		return nil, errors.New("empty token info")
+	}
+
 	tdata := make(map[string]interface{})
 
-	ttype := data["token_type"].(string)
-	gtype := data["grant_type"].(string)
-
-	realm := data["realm"].(string)
-	exp := data["expires_in"].(float64)
-	tok := data["access_token"].(string)
+	ttype, err := stringField(data, "token_type")
+	if err != nil {
+		return nil, err
+	}
+	gtype, err := stringField(data, "grant_type")
+	if err != nil {
+		return nil, err
+	}
+	realm, err := stringField(data, "realm")
+	if err != nil {
+		return nil, err
+	}
+	tok, err := stringField(data, "access_token")
+	if err != nil {
+		return nil, err
+	}
+	exp, ok := data["expires_in"].(float64)
+	if !ok {
+		return nil, errors.New("missing or invalid field \"expires_in\" in token info")
+	}
+	if math.IsNaN(exp) || exp < 0 || exp > math.MaxInt32 {
+		return nil, errors.New("field \"expires_in\" in token info out of range")
+	}
 	if ttype != t.TokenType {
 		return nil, errors.New("token type mismatch")
 	}
@@ -163,9 +248,15 @@ func ParseTokenContainer(t *oauth2.Token, data map[string]interface{}) (*TokenCo
 		return nil, errors.New("mismatch between verify request and answer")
 	}
 
-	scopes := data["scope"].([]interface{})
+	scopes, ok := data["scope"].([]interface{})
+	if !ok {
+		return nil, errors.New("missing or invalid field \"scope\" in token info")
+	}
 	for _, scope := range scopes {
-		sscope := scope.(string)
+		sscope, ok := scope.(string)
+		if !ok {
+			return nil, errors.New("invalid entry in field \"scope\" in token info")
+		}
 		sval, ok := data[sscope]
 		if ok {
 			tdata[sscope] = sval
@@ -184,8 +275,8 @@ func ParseTokenContainer(t *oauth2.Token, data map[string]interface{}) (*TokenCo
 	}, nil
 }
 
-func getTokenContainerForToken(o Options, token *oauth2.Token) (*TokenContainer, error) {
-	body, err := requestAuthInfo(o, token)
+func getTokenContainerForToken(ctx context.Context, o Options, token *oauth2.Token) (*TokenContainer, error) {
+	body, err := requestAuthInfo(ctx, o, token)
 	if err != nil {
 		errorf("[Gin-OAuth] RequestAuthInfo failed caused by: %s", err)
 		return nil, err
@@ -208,30 +299,36 @@ func getTokenContainerForToken(o Options, token *oauth2.Token) (*TokenContainer,
 	return ParseTokenContainer(token, data)
 }
 
+// GetTokenContainer requests and validates the token information for
+// token. Use GetTokenContainerContext to be able to cancel the request.
 func GetTokenContainer(token *oauth2.Token) (*TokenContainer, error) {
-	return getTokenContainerForToken(Options{}, token)
+	return getTokenContainerForToken(context.Background(), Options{}, token)
 }
 
-func getTokenContainer(o Options, ctx *gin.Context) (*TokenContainer, bool) {
-	var oauthToken *oauth2.Token
-	var tc *TokenContainer
-	var err error
+// GetTokenContainerContext is like GetTokenContainer, but the request is
+// bound to ctx.
+func GetTokenContainerContext(ctx context.Context, token *oauth2.Token) (*TokenContainer, error) {
+	return getTokenContainerForToken(ctx, Options{}, token)
+}
 
-	if oauthToken, err = extractToken(ctx.Request); err != nil {
+func getTokenContainer(ctx context.Context, o Options, r *http.Request) (*TokenContainer, error) {
+	oauthToken, err := extractToken(r)
+	if err != nil {
 		errorf("[Gin-OAuth] Can not extract oauth2.Token, caused by: %s", err)
-		return nil, false
+		return nil, err
 	}
 	if !oauthToken.Valid() {
 		infof("[Gin-OAuth] Invalid Token - nil or expired")
-		return nil, false
+		return nil, errors.New("invalid token")
 	}
 
-	if tc, err = getTokenContainerForToken(o, oauthToken); err != nil {
+	tc, err := getTokenContainerForToken(ctx, o, oauthToken)
+	if err != nil {
 		errorf("[Gin-OAuth] Can not extract TokenContainer, caused by: %s", err)
-		return nil, false
+		return nil, err
 	}
 
-	return tc, true
+	return tc, nil
 }
 
 // Valid validates that the AccessToken within TokenContainer is not
@@ -286,59 +383,79 @@ func AuthChain(endpoint oauth2.Endpoint, accessCheckFunctions ...AccessCheckFunc
 	return AuthChainOptions(Options{Endpoint: endpoint}, accessCheckFunctions...)
 }
 
+// AuthChainOptions is like AuthChain, but takes Options. The token
+// verification and all AccessCheckFunctions run synchronously on the
+// request goroutine, bound by a context with the deadline VarianceTimer.
+// If the deadline is exceeded the request is aborted with 504 and the
+// outbound request to the tokeninfo endpoint is cancelled.
 func AuthChainOptions(o Options, accessCheckFunctions ...AccessCheckFunction) gin.HandlerFunc {
 	// init
 	AuthInfoURL = o.Endpoint.TokenURL
 	// middleware
 	return func(ctx *gin.Context) {
 		t := time.Now()
-		varianceControl := make(chan bool, 1)
 
-		go func() {
-			tokenContainer, ok := getTokenContainer(o, ctx)
-			if !ok {
-				// set LOCATION header to auth endpoint such that the user can easily get a new access-token
-				ctx.Writer.Header().Set("Location", o.Endpoint.AuthURL)
-				ctx.AbortWithError(http.StatusUnauthorized, errors.New("no token in context"))
-				varianceControl <- false
+		timeout := VarianceTimer
+		if timeout <= 0 {
+			timeout = DefaultVarianceTimer
+		}
+		reqCtx, cancel := context.WithTimeout(ctx.Request.Context(), timeout)
+		defer cancel()
+
+		// interrupted aborts the request if reqCtx is done and reports
+		// whether it did.
+		interrupted := func() bool {
+			switch err := reqCtx.Err(); {
+			case err == nil:
+				return false
+			case errors.Is(err, context.DeadlineExceeded) && ctx.Request.Context().Err() == nil:
+				ctx.AbortWithError(http.StatusGatewayTimeout, errors.New("authorization check overtime"))
+				infofv2("[Gin-OAuth] %12v %s overtime", time.Since(t), ctx.Request.URL.Path)
+			default:
+				// the client went away, nobody is waiting for a response
+				ctx.Abort()
+				infofv2("[Gin-OAuth] %12v %s canceled", time.Since(t), ctx.Request.URL.Path)
+			}
+			return true
+		}
+
+		tokenContainer, err := getTokenContainer(reqCtx, o, ctx.Request)
+		if err != nil {
+			if interrupted() {
 				return
 			}
-
-			if !tokenContainer.Valid() {
-				// set LOCATION header to auth endpoint such that the user can easily get a new access-token
-				ctx.Writer.Header().Set("Location", o.Endpoint.AuthURL)
-				ctx.AbortWithError(http.StatusUnauthorized, errors.New("invalid Token"))
-				varianceControl <- false
-				return
-			}
-
-			for i, fn := range accessCheckFunctions {
-				if fn(tokenContainer, ctx) {
-					varianceControl <- true
-					break
-				}
-
-				if len(accessCheckFunctions)-1 == i {
-					ctx.AbortWithError(http.StatusForbidden, errors.New("access to the Resource is forbidden"))
-					varianceControl <- false
-					return
-				}
-			}
-		}()
-
-		select {
-		case ok := <-varianceControl:
-			if !ok {
-				infofv2("[Gin-OAuth] %12v %s access not allowed", time.Since(t), ctx.Request.URL.Path)
-				return
-			}
-		case <-time.After(VarianceTimer):
-			ctx.AbortWithError(http.StatusGatewayTimeout, errors.New("authorization check overtime"))
-			infofv2("[Gin-OAuth] %12v %s overtime", time.Since(t), ctx.Request.URL.Path)
+			// set LOCATION header to auth endpoint such that the user can easily get a new access-token
+			ctx.Writer.Header().Set("Location", o.Endpoint.AuthURL)
+			ctx.AbortWithError(http.StatusUnauthorized, errors.New("no token in context"))
+			infofv2("[Gin-OAuth] %12v %s access not allowed", time.Since(t), ctx.Request.URL.Path)
 			return
 		}
 
-		infofv2("[Gin-OAuth] %12v %s access allowed", time.Since(t), ctx.Request.URL.Path)
+		if !tokenContainer.Valid() {
+			// set LOCATION header to auth endpoint such that the user can easily get a new access-token
+			ctx.Writer.Header().Set("Location", o.Endpoint.AuthURL)
+			ctx.AbortWithError(http.StatusUnauthorized, errors.New("invalid Token"))
+			infofv2("[Gin-OAuth] %12v %s access not allowed", time.Since(t), ctx.Request.URL.Path)
+			return
+		}
+
+		for _, fn := range accessCheckFunctions {
+			if interrupted() {
+				return
+			}
+			if fn(tokenContainer, ctx) {
+				infofv2("[Gin-OAuth] %12v %s access allowed", time.Since(t), ctx.Request.URL.Path)
+				return
+			}
+		}
+
+		// a check function failing because of the deadline is a timeout, not a denial
+		if interrupted() {
+			return
+		}
+		// also reached with an empty chain: fail closed
+		ctx.AbortWithError(http.StatusForbidden, errors.New("access to the Resource is forbidden"))
+		infofv2("[Gin-OAuth] %12v %s access not allowed", time.Since(t), ctx.Request.URL.Path)
 	}
 }
 
@@ -370,7 +487,7 @@ func RequestLogger(keys []string, contentKey string) gin.HandlerFunc {
 				for _, key := range keys {
 					val, keyPresent := c.Get(key)
 					if keyPresent {
-						values = append(values, val.(string))
+						values = append(values, fmt.Sprint(val))
 					}
 				}
 				infof("[Gin-OAuth] Request: %+v for %s", data, strings.Join(values, "-"))

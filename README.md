@@ -292,6 +292,19 @@ A handler will fetch user information from the gin.Context that's stored in gith
 - In your browser, follow the login, and choose your identity to login with
 - You'll be redirected to the http://127.0.0.1:8081/auth endpoint, which should show your identity data
 
+## Timeouts and Cancellation
+
+`ginoauth2.VarianceTimer` (default 10s) is the deadline for the whole
+authorization of a request. The token verification and all
+`AccessCheckFunction`s run on the request goroutine. When the deadline
+expires, or the client disconnects, the outbound request to the
+tokeninfo endpoint is cancelled and nothing keeps running in the
+background. On timeout the middleware responds with `504`.
+
+`AccessCheckFunction`s that do I/O must use `ctx.Request.Context()` for
+it, otherwise they can not be interrupted. Also set `ReadHeaderTimeout`
+and `ReadTimeout` on your `http.Server`.
+
 ## Contributing/TODO
 
 We welcome contributions from the community; just submit a pull request. To help you get started, here are some items that we'd love help with:

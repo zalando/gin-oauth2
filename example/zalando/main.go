@@ -16,38 +16,38 @@ import (
 var USERS []zalando.AccessTuple = []zalando.AccessTuple{
 	{
 		Realm: "/employees",
-		Uid: "sszuecs",
-		Cn: "Sandor Szücs",
+		Uid:   "sszuecs",
+		Cn:    "Sandor Szücs",
 	},
 	{
 		Realm: "/employees",
-		Uid: "njuettner",
-		Cn: "Nick Jüttner",
+		Uid:   "njuettner",
+		Cn:    "Nick Jüttner",
 	},
 }
 
 var TEAMS []zalando.AccessTuple = []zalando.AccessTuple{
 	{
 		Realm: "teams",
-		Uid: "opensourceguild",
-		Cn: "OpenSource",
+		Uid:   "opensourceguild",
+		Cn:    "OpenSource",
 	},
 	{
 		Realm: "teams",
-		Uid: "tm",
-		Cn: "Platform Engineering / System",
+		Uid:   "tm",
+		Cn:    "Platform Engineering / System",
 	},
 	{
 		Realm: "teams",
-		Uid: "teapot",
-		Cn: "Platform / Cloud API",
+		Uid:   "teapot",
+		Cn:    "Platform / Cloud API",
 	},
 }
 var SERVICES []zalando.AccessTuple = []zalando.AccessTuple{
 	{
 		Realm: "services",
-		Uid: "foo",
-		Cn: "Fooservice",
+		Uid:   "foo",
+		Cn:    "Fooservice",
 	},
 }
 
@@ -58,7 +58,7 @@ func main() {
 	router.Use(ginoauth2.RequestLogger([]string{"uid"}, "data"))
 	router.Use(gin.Recovery())
 
-	ginoauth2.VarianceTimer = 300 * time.Millisecond // defaults to 30s
+	ginoauth2.VarianceTimer = 300 * time.Millisecond // defaults to 10s
 
 	public := router.Group("/api")
 	public.GET("/", func(c *gin.Context) {

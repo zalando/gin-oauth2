@@ -14,11 +14,13 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/golang/glog"
+	ginoauth2 "github.com/zalando/gin-oauth2"
 	goauth "google.golang.org/api/oauth2/v2"
 	"google.golang.org/api/option"
 
@@ -173,20 +175,23 @@ func Auth() gin.HandlerFunc {
 			return
 		}
 
-		tok, err := conf.Exchange(context.TODO(), ctx.Query("code"))
+		reqCtx, cancel := context.WithTimeout(ctx.Request.Context(), timeout())
+		defer cancel()
+
+		tok, err := conf.Exchange(reqCtx, ctx.Query("code"))
 		if err != nil {
 			ctx.AbortWithError(http.StatusBadRequest, fmt.Errorf("failed to exchange code for oauth token: %w", err))
 			return
 		}
 
-		oAuth2Service, err := goauth.NewService(ctx, option.WithTokenSource(conf.TokenSource(ctx, tok)))
+		oAuth2Service, err := goauth.NewService(reqCtx, option.WithTokenSource(conf.TokenSource(reqCtx, tok)))
 		if err != nil {
 			glog.Errorf("[Gin-OAuth] Failed to create oauth service: %v", err)
 			ctx.AbortWithError(http.StatusInternalServerError, fmt.Errorf("failed to create oauth service: %w", err))
 			return
 		}
 
-		userInfo, err := oAuth2Service.Userinfo.Get().Do()
+		userInfo, err := oAuth2Service.Userinfo.Get().Context(reqCtx).Do()
 		if err != nil {
 			glog.Errorf("[Gin-OAuth] Failed to get userinfo for user: %v", err)
 			ctx.AbortWithError(http.StatusInternalServerError, fmt.Errorf("failed to get userinfo for user: %w", err))
@@ -202,4 +207,12 @@ func Auth() gin.HandlerFunc {
 			return
 		}
 	}
+}
+
+// timeout returns the deadline for the outbound calls of the login flow.
+func timeout() time.Duration {
+	if ginoauth2.VarianceTimer > 0 {
+		return ginoauth2.VarianceTimer
+	}
+	return ginoauth2.DefaultVarianceTimer
 }
