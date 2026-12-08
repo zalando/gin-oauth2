@@ -3,7 +3,9 @@
 package zalando
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,14 +50,46 @@ var OAuth2Endpoint = oauth2.Endpoint{
 // TeamAPI is a custom API
 var TeamAPI string = "https://teams.auth.zalando.com/api/teams"
 
+// uidFromScopes returns the uid of the token container. ok is false if
+// the token container has no uid or it is not a string.
+func uidFromScopes(tc *ginoauth2.TokenContainer) (uid string, ok bool) {
+	if tc == nil {
+		return "", false
+	}
+	uid, ok = tc.Scopes["uid"].(string)
+	return uid, ok
+}
+
+// requestContext returns the context of the request of ctx.
+func requestContext(ctx *gin.Context) context.Context {
+	if ctx == nil || ctx.Request == nil {
+		return context.Background()
+	}
+	return ctx.Request.Context()
+}
+
 // RequestTeamInfo is a function that returns team information for a
-// given token.
+// given token. Use RequestTeamInfoContext to be able to cancel the
+// request.
 func RequestTeamInfo(tc *ginoauth2.TokenContainer, uri string) ([]byte, error) {
+	return RequestTeamInfoContext(context.Background(), tc, uri)
+}
+
+// RequestTeamInfoContext is like RequestTeamInfo, but the request is
+// bound to ctx.
+func RequestTeamInfoContext(ctx context.Context, tc *ginoauth2.TokenContainer, uri string) ([]byte, error) {
+	uid, ok := uidFromScopes(tc)
+	if !ok {
+		return nil, errors.New("token has no valid uid")
+	}
+	if tc.Token == nil {
+		return nil, errors.New("token container has no token")
+	}
 	var uv = make(url.Values)
-	uv.Set("member", tc.Scopes["uid"].(string))
+	uv.Set("member", uid)
 	infoURL := uri + "?" + uv.Encode()
-	client := &http.Client{Transport: &ginoauth2.Transport}
-	req, err := http.NewRequest("GET", infoURL, nil)
+	client := &http.Client{Transport: &ginoauth2.Transport, Timeout: ginoauth2.HTTPClientTimeout}
+	req, err := http.NewRequestWithContext(ctx, "GET", infoURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +101,14 @@ func RequestTeamInfo(tc *ginoauth2.TokenContainer, uri string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, ginoauth2.MaxResponseBodySize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > ginoauth2.MaxResponseBodySize {
+		return nil, fmt.Errorf("response of the team API exceeds %d bytes", ginoauth2.MaxResponseBodySize)
+	}
+	return body, nil
 }
 
 // GroupCheck is an authorization function that checks, if the Token
@@ -77,7 +118,12 @@ func RequestTeamInfo(tc *ginoauth2.TokenContainer, uri string) ([]byte, error) {
 func GroupCheck(at []AccessTuple) func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool {
 	ats := at
 	return func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool {
-		blob, err := RequestTeamInfo(tc, TeamAPI)
+		uid, ok := uidFromScopes(tc)
+		if !ok {
+			glog.Errorf("[Gin-OAuth] token has no valid uid")
+			return false
+		}
+		blob, err := RequestTeamInfoContext(requestContext(ctx), tc, TeamAPI)
 		if err != nil {
 			glog.Errorf("[Gin-OAuth] failed to get team info, caused by: %s", err)
 			return false
@@ -94,10 +140,10 @@ func GroupCheck(at []AccessTuple) func(tc *ginoauth2.TokenContainer, ctx *gin.Co
 				at := ats[idx]
 				if teamInfo.Id == at.Uid {
 					granted = true
-					glog.Infof("[Gin-OAuth] Grant access to %s as team member of \"%s\"\n", tc.Scopes["uid"].(string), teamInfo.Id)
+					glog.Infof("[Gin-OAuth] Grant access to %s as team member of \"%s\"\n", uid, teamInfo.Id)
 				}
 				if teamInfo.Type == "official" {
-					ctx.Set("uid", tc.Scopes["uid"].(string))
+					ctx.Set("uid", uid)
 					ctx.Set("team", teamInfo.Id)
 				}
 			}
@@ -114,7 +160,10 @@ func GroupCheck(at []AccessTuple) func(tc *ginoauth2.TokenContainer, ctx *gin.Co
 func UidCheck(at []AccessTuple) func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool {
 	ats := at
 	return func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool {
-		uid := tc.Scopes["uid"].(string)
+		uid, ok := uidFromScopes(tc)
+		if !ok {
+			return false
+		}
 		for idx := range ats {
 			at := ats[idx]
 			if tc.Realm == at.Realm && uid == at.Uid {
@@ -178,7 +227,11 @@ func ScopeAndCheck(name string, scopes ...string) func(tc *ginoauth2.TokenContai
 // checking if the user/team is authorized.
 func NoAuthorization() func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool {
 	return func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool {
-		blob, err := RequestTeamInfo(tc, TeamAPI)
+		uid, ok := uidFromScopes(tc)
+		if !ok {
+			return false
+		}
+		blob, err := RequestTeamInfoContext(requestContext(ctx), tc, TeamAPI)
 		if err != nil {
 			return false
 		}
@@ -191,7 +244,7 @@ func NoAuthorization() func(tc *ginoauth2.TokenContainer, ctx *gin.Context) bool
 		}
 		for _, teamInfo := range data {
 			if teamInfo.Type == "official" {
-				ctx.Set("uid", tc.Scopes["uid"].(string))
+				ctx.Set("uid", uid)
 				ctx.Set("team", teamInfo.Id)
 				return true
 			}

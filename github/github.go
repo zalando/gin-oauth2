@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/golang/glog"
+	ginoauth2 "github.com/zalando/gin-oauth2"
 
 	"github.com/google/go-github/github"
 	"golang.org/x/oauth2"
@@ -113,7 +115,8 @@ func Auth() gin.HandlerFunc {
 			return
 		}
 
-		stdctx := context.Background()
+		stdctx, cancel := context.WithTimeout(ctx.Request.Context(), timeout())
+		defer cancel()
 		tok, err := conf.Exchange(stdctx, ctx.Query("code"))
 		if err != nil {
 			ctx.AbortWithError(http.StatusBadRequest, fmt.Errorf("failed to do exchange: %w", err))
@@ -150,4 +153,12 @@ func stringFromPointer(strPtr *string) (res string) {
 	}
 	res = *strPtr
 	return res
+}
+
+// timeout returns the deadline for the outbound calls of the login flow.
+func timeout() time.Duration {
+	if ginoauth2.VarianceTimer > 0 {
+		return ginoauth2.VarianceTimer
+	}
+	return ginoauth2.DefaultVarianceTimer
 }
